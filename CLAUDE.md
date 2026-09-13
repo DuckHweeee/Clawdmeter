@@ -102,6 +102,7 @@ firmware/src/
   logo.h                    — 80×80 RGB565 logo
   font_*.c                  — pre-compiled LVGL 9 bitmap fonts (Tiempos 56/34, Styrene 48/28/24/20/16/14/12, Mono 32/18)
   splash_animations.h       — generated, do not hand-edit
+  mascot_scenes.h           — generated, do not hand-edit
 docs/porting/               — adding-a-board.md, hal-contract.md, capability-flags.md
 ```
 
@@ -128,6 +129,15 @@ pio run -d firmware -e waveshare_amoled_216 -t upload --upload-port /dev/ttyACM0
 ```
 
 If `pio` isn't on PATH: try `~/.platformio/penv/bin/pio` (Linux/macOS pio install) or `brew install platformio` on macOS.
+
+On a Homebrew Python (PEP 668, "externally managed") `pip install --user
+platformio` is refused. Give PlatformIO its own venv instead — that is exactly
+what `~/.platformio/penv` is, so the fallback path above keeps working:
+
+```bash
+python3.13 -m venv ~/.platformio/penv
+~/.platformio/penv/bin/pip install platformio
+```
 
 Device path differs by OS: `/dev/cu.usbmodem*` on macOS, `/dev/ttyACM0` on Linux. Both expose the ESP32-S3 native USB-JTAG (no boot-mode dance needed).
 
@@ -159,6 +169,48 @@ the boot-screen swap trick below to capture any screen. **The sim renders with
 desktop LVGL and fake data — always do a final check on real hardware before
 merging panel-related changes** (col offsets, rotation, rounding live in the
 hardware boards, not shared code).
+
+### Live mode / desktop widget
+
+`SIM_LIVE=1` swaps scenario playback for the daemon's real payload, read from
+`~/.config/claude-usage-monitor/last.json` (written by `write_state()` in
+`daemon/claude_usage_daemon.py` on every poll). `./widget-mac.sh` is the
+wrapper: live mode + `SIM_SCALE=0.5` + `SIM_TOPMOST=1`, i.e. a 240×240
+always-on-top desk widget running the real firmware UI.
+
+Two things make it work without hardware: the daemon **polls even when
+discovery finds no device** (otherwise it only ever polled after connecting, so
+the file would stay empty until a board existed), and payload **staleness drives
+the link state** — a `ts` older than 150 s makes the sim report the link down,
+which lights up the same `disconnected-plug-pixel` scene the firmware shows for
+a dead daemon. `SIM_SCALE` resizes the window only; the renderer keeps a logical
+480×480 space so touch coordinates and the screenshot path are unaffected.
+
+Note the daemon needs **Python 3.10+** (`str | None` annotations); macOS system
+python is 3.9, which is why `install-mac.sh` hunts for a newer interpreter.
+
+`./build-widget-mac.sh` packages that live-mode binary as `dist/Clawdmeter.app`
+(`--install` also copies it to `~/Applications`). The one subtle part is SDL:
+`sdl2-compat` dlopens SDL3 via an rpath instead of linking it, so **both**
+dylibs are copied into `Contents/Frameworks` and the executable's load command
+plus the library's rpath are rewritten to point inside the bundle — otherwise
+the app dies whenever Homebrew touches SDL. The bundle is ad-hoc codesigned
+because macOS rejects one whose libraries were rewritten after signing. The
+icon comes from `tools/make_app_icon.js`, which renders a frame straight out of
+`splash_animations.h` (official art, nearest-neighbour scaled, no ImageMagick).
+
+`./build-menubar-mac.sh --install` adds the menu bar utility
+(`macos/ClawdmeterBar.swift`, `NSStatusItem`, built with Command Line Tools
+`swiftc`) and a LaunchAgent so it starts at login. Note `SMAppService` is
+macOS 13+, so login registration goes through a LaunchAgent plist to keep
+Monterey working. Swift only allows top-level code in `main.swift`, so launch
+is split into `macos/main.swift`; that split is what lets the snapshot/format
+logic be compiled into a test binary.
+
+**A real macOS widget is not on the table here**: desktop widgets need Sonoma
+(14+), and Notification Center widgets need a signed WidgetKit extension built
+with full Xcode. A menu bar item is the equivalent that Monterey + Command Line
+Tools can actually deliver.
 
 ## QA your own UI changes — don't ask the user
 
@@ -245,6 +297,76 @@ See `~/.claude/projects/.../memory/` files for persistent context (user is an em
 - Fonts and icons re-scaled ~1.9× for the higher-DPI panel.
 - All UI margins widened to 20px to clear the rounded display corners.
 - Battery icons converted to RGB565A8 alpha so they blend cleanly over the splash animations.
+
+## Clock
+
+Opt-in, daemon-driven, no RTC on most boards. `clock = off|auto|12|24` in
+`~/.config/claude-usage-monitor/config`; when on, `add_clock_fields()` puts
+`"t"` (local wall-clock epoch — UTC already shifted by the tz offset, so the
+firmware reads it with `gmtime_r`) and `"tf"` (12 or 24) in the payload.
+`auto` detects the host format via `AppleICUForce*HourTime`, falling back to
+the C locale.
+
+`update_clock()` in `ui.cpp` advances it locally between payloads and rewrites
+the labels only when the minute changes. It renders in two places:
+
+- the **usage title**, replacing the word "Usage";
+- a smaller label **over the splash art** (`lbl_splash_clock`).
+
+Two things that are easy to get wrong when touching this:
+
+1. `update_clock()` must stay **above** the `current_screen != SCREEN_USAGE`
+   early-return in `ui_tick_anim()` — below it, the splash clock never ticks.
+2. The splash clock is only created when `splash_uses_lvgl_canvas()` is true.
+   On PSRAM-less boards the splash blits cells straight to the panel and would
+   paint over any LVGL widget on the next full repaint (the same reason the
+   battery icon is hidden on the splash). Don't "fix" it by always creating it.
+
+With the clock off, both labels stay hidden and the splash is unchanged.
+
+## Mascot scene pack
+
+75 single-frame Clawd scenes (`assets/Claude-Mascot-Pack-SVG/`), converted to
+`firmware/src/mascot_scenes.h`:
+
+```bash
+node tools/convert_mascot_pack.js                  # → firmware/src/mascot_scenes.h
+node tools/convert_mascot_pack.js --verify DIR     # + per-scene PNGs and a contact sheet
+```
+
+**These SVGs are pixel art, not vector art** — each file is a grid of uniform
+`<rect>`s with `shape-rendering="crispEdges"` on a 2000×2000 viewBox. So there
+is nothing to rasterize: the converter recovers the integer cell grid exactly
+and emits the *same* palette-indexed cell format as `splash_animations.h` (one
+byte per cell into a ≤16-colour RGB565 palette, index 0 = background). All 75
+scenes cost 33 KB. Rasterizing to RGB565A8 bitmaps instead would be both lossy
+and ~20× larger. No ImageMagick needed — previews are written via zlib.
+
+Three quirks the converter handles, each guarded by a hard failure rather than
+silent fallback: some files wrap every rect in `transform="translate(…)
+rotate(-180)"` (a no-op that round-trips to the rect's own position); the grid
+phase differs per file and a few files have irregular steps, so the pitch is
+least-squares fitted per file, **seeded from the modal gap, not the smallest** —
+stray rects nudged a few units off-slot (`confusion-spiral-pixel`) would
+otherwise fit a 4-unit "pitch" and shear the scene; and `secure-access-padlock`
+carries a sub-cell `<polygon>` of export cruft parked in the artboard corner,
+dropped because it would balloon the bounding box.
+
+Scenes are emitted as single-frame `splash_anim_def_t` entries placed on the
+same 55×37 stage as the animations — horizontally centred and bottom-anchored
+(`oy + h == 37`), matching all 17 animations — so `compose_stage()` places them
+with no engine changes. A still is just an animation whose loop is one frame.
+
+`splash.cpp` holds one `catalog[]` over both sources (17 animations + 75
+scenes). The usage-rate groups interleave them (4 animations + 4 scenes each),
+and `splash_set_link()` lets a broken daemon link outrank the rate:
+`disconnected-plug-pixel` when the link drops, `system-error-alert` when a
+payload won't parse. A fresh boot that has never connected is deliberately
+*not* an error state. Everything unmapped stays reachable via `splash_next()`.
+
+**The corner mascot stays on animation names only** — `splash_mascot_create()`
+sizes its buffer for the largest act (pointing, 28×21 cells) and pack scenes run
+up to 31×23. `anim_by_name()` is scoped to `splash_anims[]` to enforce that.
 
 ## Daemon / host side
 
