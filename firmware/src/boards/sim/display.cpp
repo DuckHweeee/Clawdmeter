@@ -29,17 +29,47 @@ void display_hal_init(void) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         exit(1);
     }
+
+    // Window size is independent of the panel resolution: the renderer keeps a
+    // logical LCD_WIDTH x LCD_HEIGHT coordinate space and SDL scales it to
+    // whatever the window is, so the UI code and touch coordinates never see
+    // the difference. SIM_SCALE shrinks it for desk-widget use (SIM_SCALE=0.5
+    // -> 240x240) and SIM_TOPMOST keeps it above other windows.
+    float scale = 1.0f;
+    if (const char* sc = getenv("SIM_SCALE")) {
+        scale = (float)atof(sc);
+        if (scale < 0.1f || scale > 8.0f) {
+            fprintf(stderr, "[sim] ignoring SIM_SCALE=%s (want 0.1-8.0)\n", sc);
+            scale = 1.0f;
+        }
+    }
+    const char* top = getenv("SIM_TOPMOST");
+    Uint32 flags = SDL_WINDOW_RESIZABLE;
+    if (top && *top && strcmp(top, "0") != 0) flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+
     win = SDL_CreateWindow("Clawdmeter sim",
                            SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           LCD_WIDTH, LCD_HEIGHT, 0);
+                           (int)(LCD_WIDTH * scale), (int)(LCD_HEIGHT * scale), flags);
     ren = SDL_CreateRenderer(win, -1, 0);
     if (!win || !ren) {
         fprintf(stderr, "SDL window/renderer failed: %s\n", SDL_GetError());
         exit(1);
     }
+    // Letterboxes rather than distorting if the user drags a non-square window.
+    SDL_RenderSetLogicalSize(ren, LCD_WIDTH, LCD_HEIGHT);
     tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB565,
                             SDL_TEXTUREACCESS_STREAMING, LCD_WIDTH, LCD_HEIGHT);
     shadow = (uint16_t*)calloc((size_t)LCD_WIDTH * LCD_HEIGHT, 2);
+}
+
+// Window pixels -> panel pixels. Mouse events arrive in window coordinates; with
+// a scaled window those are not panel coordinates, so touch.cpp routes through
+// here instead of using the raw values.
+void sim_display_window_to_panel(int wx, int wy, int* px, int* py) {
+    float fx = (float)wx, fy = (float)wy;
+    if (ren) SDL_RenderWindowToLogical(ren, wx, wy, &fx, &fy);
+    *px = (int)fx;
+    *py = (int)fy;
 }
 
 void display_hal_begin(void) { present(); }

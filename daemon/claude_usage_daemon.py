@@ -39,6 +39,10 @@ KEYCHAIN_SERVICE = "Claude Code-credentials"
 DEFAULT_CONFIG_DIR = Path.home() / ".claude"
 SAVED_ADDR_FILE = Path.home() / ".config" / "claude-usage-monitor" / "ble-address"
 CONFIG_FILE = Path.home() / ".config" / "claude-usage-monitor" / "config"
+# Last polled payload, for local consumers that aren't the device — currently
+# the desktop simulator's live mode (see SIM-USAGE.md). Written on every poll,
+# whether or not a board is connected, so it works before the hardware arrives.
+STATE_FILE = Path.home() / ".config" / "claude-usage-monitor" / "last.json"
 
 API_URL = "https://api.anthropic.com/v1/messages"
 API_HEADERS_TEMPLATE = {
@@ -404,6 +408,22 @@ def add_clock_fields(payload: dict) -> None:
     payload["tf"] = tf
 
 
+def write_state(payload: dict) -> None:
+    """Publish the freshest payload for local consumers (the sim widget).
+
+    Adds "ts" (poll wall-clock) so a reader can tell live data from a stale
+    file left behind by a dead daemon. Written via tmp+rename so a reader
+    polling the path never observes a half-written file.
+    """
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({**payload, "ts": int(time.time())}))
+        tmp.replace(STATE_FILE)
+    except OSError as e:
+        log(f"Could not write {STATE_FILE}: {e}")
+
+
 async def poll_api(token: str) -> dict | None:
     headers = dict(API_HEADERS_TEMPLATE)
     headers["Authorization"] = f"Bearer {token}"
@@ -578,6 +598,7 @@ async def poll_active(selector: PlanSelector = _SELECTOR) -> tuple[dict | None, 
     active = selector.choose(sessions)
     if len(dirs) > 1:
         log(f"Active plan: {active} (s={sessions[active]})")
+    write_state(payloads[active])
     return payloads[active], False
 
 
@@ -819,12 +840,24 @@ async def main() -> None:
 
     backoff = 1
     skip_addr: str | None = None  # macOS: a peripheral to skip for one cycle
+    last_deviceless_poll = 0.0
     while not stop_event.is_set():
         # Apply any pending skip exactly once, then clear it so the next
         # cycle re-tries retrieveConnected (the device may have recovered).
         target = await discover_target(skip_addr=skip_addr)
         skip_addr = None
         if not target:
+            # No board — not paired yet, powered off, or simply not bought yet.
+            # Keep polling on the normal interval anyway so STATE_FILE stays
+            # fresh: the desktop widget reads it and is the one consumer that
+            # works without hardware. The discovery retry uses exponential
+            # backoff, so gate the API call on POLL_INTERVAL separately.
+            now = time.monotonic()
+            if now - last_deviceless_poll >= POLL_INTERVAL:
+                if last_deviceless_poll == 0.0:
+                    log(f"No device yet — polling for {STATE_FILE} (widget) only")
+                last_deviceless_poll = now
+                await poll_active_payload()   # writes STATE_FILE as a side effect
             log(f"Device not found, retrying in {backoff}s...")
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)

@@ -1,14 +1,18 @@
 #include "board.h"
 #include "../../hal/touch_hal.h"
+#include "sim_platform.h"
 #include <SDL.h>
 
 void touch_hal_init(void) {}
 
 // Mouse position + left button = one finger. Events are pumped every loop
-// by sim_main.cpp, so SDL_GetMouseState is always fresh here.
+// by sim_main.cpp, so SDL_GetMouseState is always fresh here. The window can be
+// scaled (SIM_SCALE), so window coordinates go through the renderer's logical
+// mapping before they are treated as panel coordinates.
 void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
-    int mx, my;
-    uint32_t b = SDL_GetMouseState(&mx, &my);
+    int wx, wy, mx, my;
+    uint32_t b = SDL_GetMouseState(&wx, &wy);
+    sim_display_window_to_panel(wx, wy, &mx, &my);
     if (mx < 0) mx = 0;
     if (mx >= LCD_WIDTH) mx = LCD_WIDTH - 1;
     if (my < 0) my = 0;

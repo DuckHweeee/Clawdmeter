@@ -1,7 +1,14 @@
-// BLE stub + scenario playback. Implements ble.h without any transport: a
-// JSONL scenario file stands in for the daemon, delivered through the same
-// ble_has_data()/ble_get_data() path main.cpp uses on hardware — so JSON
-// parsing, usage-rate tracking, and the chime trigger all run for real.
+// BLE stub with two sources. Implements ble.h without any transport, feeding
+// main.cpp through the same ble_has_data()/ble_get_data() path it uses on
+// hardware — so JSON parsing, usage-rate tracking, and the chime all run for
+// real either way.
+//
+//   scenario mode (default) — a JSONL file of canned states, stepped with the
+//     keyboard. For UI work.
+//   live mode (SIM_LIVE)    — reads the daemon's real payload from
+//     ~/.config/claude-usage-monitor/last.json, which the daemon rewrites on
+//     every poll (with or without a board attached). This is the desktop
+//     widget: the firmware UI, live data, no hardware. See SIM-USAGE.md.
 #include "../../ble.h"
 #include "sim_platform.h"
 #include <Arduino.h>
@@ -9,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #define MAX_STATES 64
 #define MAX_LINE   512
@@ -26,6 +35,79 @@ static bool     playing = true;
 static bool     connected = true;
 static bool     pending = false;      // a state is queued for main's next poll
 static uint32_t delivered_ms = 0;
+
+// ---- Live mode ----
+// The daemon stamps each payload with "ts" (epoch seconds). Older than this and
+// we report the link as down, which drives the same disconnected artwork the
+// firmware shows when a real daemon goes away. The daemon polls every 60 s, so
+// this allows two missed polls before calling it stale.
+#define LIVE_STALE_S   150
+#define LIVE_POLL_MS   2000          // how often we stat() the file
+
+static bool      live_mode = false;
+static char      live_path[512];
+static char      live_json[MAX_LINE];
+static time_t    live_file_mtime = 0;
+static off_t     live_file_size = -1;
+static uint32_t  live_checked_ms = 0;
+static bool      live_have_data = false;
+static long      live_payload_ts = 0;
+
+// SIM_LIVE=1 uses the default path; SIM_LIVE=/some/file.json overrides it.
+static void live_init(void) {
+    const char* env = getenv("SIM_LIVE");
+    if (!env || !*env) return;
+    if (strcmp(env, "1") == 0 || strcmp(env, "true") == 0) {
+        const char* home = getenv("HOME");
+        snprintf(live_path, sizeof(live_path),
+                 "%s/.config/claude-usage-monitor/last.json", home ? home : ".");
+    } else {
+        snprintf(live_path, sizeof(live_path), "%s", env);
+    }
+    live_mode = true;
+    connected = false;            // nothing received yet
+    printf("[sim] live mode: %s\n", live_path);
+}
+
+// Re-read the state file when it changes; queue the payload for main.cpp.
+static void live_tick(void) {
+    if (millis() - live_checked_ms < LIVE_POLL_MS) return;
+    live_checked_ms = millis();
+
+    struct stat st;
+    if (stat(live_path, &st) != 0) {
+        connected = false;        // daemon has never run, or the file is gone
+        return;
+    }
+    if (st.st_mtime != live_file_mtime || st.st_size != live_file_size) {
+        live_file_mtime = st.st_mtime;
+        live_file_size  = st.st_size;
+        FILE* f = fopen(live_path, "r");
+        if (f) {
+            size_t n = fread(live_json, 1, sizeof(live_json) - 1, f);
+            live_json[n] = 0;
+            fclose(f);
+            JsonDocument doc;
+            if (deserializeJson(doc, live_json) == DeserializationError::Ok) {
+                live_payload_ts = doc["ts"] | 0L;
+                live_have_data = true;
+                pending = true;   // hand it to main.cpp on its next poll
+            } else {
+                printf("[sim] live: %s is not valid JSON\n", live_path);
+            }
+        }
+    }
+
+    // Staleness is the link state: a daemon that stopped writing looks exactly
+    // like a board that lost its daemon.
+    const long age = live_payload_ts ? (long)time(NULL) - live_payload_ts : -1;
+    const bool fresh = live_have_data && age >= 0 && age <= LIVE_STALE_S;
+    if (fresh != connected) {
+        connected = fresh;
+        printf("[sim] live: link %s (payload age %lds)\n",
+               fresh ? "up" : "down", age);
+    }
+}
 
 static const char* FALLBACK[] = {
     "{\"name\":\"fresh\",\"s\":3.0,\"sr\":295,\"w\":12.0,\"wr\":9000,\"st\":\"allowed\",\"ok\":true}",
@@ -78,20 +160,45 @@ static void load_scenario(void) {
 
 static void refresh_title(void) {
     char t[96];
-    snprintf(t, sizeof(t), "Clawdmeter sim — %s[%d/%d] %s %s",
-             connected ? "" : "(disconnected) ",
-             cur + 1, n_states, states[cur].name,
-             playing ? "\xE2\x96\xB6" : "\xE2\x8F\xB8");
+    if (live_mode) {
+        const long age = live_payload_ts ? (long)time(NULL) - live_payload_ts : -1;
+        if (!live_have_data)
+            snprintf(t, sizeof(t), "Clawdmeter — waiting for daemon");
+        else if (connected)
+            snprintf(t, sizeof(t), "Clawdmeter — live (%lds ago)", age);
+        else
+            snprintf(t, sizeof(t), "Clawdmeter — stale (%lds ago)", age);
+    } else {
+        snprintf(t, sizeof(t), "Clawdmeter sim — %s[%d/%d] %s %s",
+                 connected ? "" : "(disconnected) ",
+                 cur + 1, n_states, states[cur].name,
+                 playing ? "\xE2\x96\xB6" : "\xE2\x8F\xB8");
+    }
     sim_display_set_title(t);
 }
 
 void ble_init(void) {
-    load_scenario();
-    pending = true;
+    live_init();
+    if (live_mode) {
+        live_tick();              // pick up an existing file immediately
+    } else {
+        load_scenario();
+        pending = true;
+    }
     refresh_title();
 }
 
 void ble_tick(void) {
+    if (live_mode) {
+        const bool was = connected;
+        live_tick();
+        static uint32_t titled_ms = 0;
+        if (was != connected || millis() - titled_ms > 1000) {
+            titled_ms = millis();
+            refresh_title();      // keep the "N s ago" counter moving
+        }
+        return;
+    }
     if (!connected || pending || !playing || n_states == 0) return;
     if (millis() - delivered_ms >= states[cur].hold_ms) {
         cur = (cur + 1) % n_states;
@@ -113,7 +220,7 @@ bool ble_has_data(void) { return connected && pending; }
 const char* ble_get_data(void) {
     pending = false;
     delivered_ms = millis();
-    return states[cur].json;
+    return live_mode ? live_json : states[cur].json;
 }
 void ble_send_ack(void)  {}
 void ble_send_nack(void) { printf("[sim] payload NACKed — check the scenario JSON\n"); }
@@ -127,25 +234,27 @@ void ble_keyboard_release(void) { printf("[sim] HID release\n"); }
 
 // ---- Playback controls (called from the sim_platform event pump) ----
 void sim_playback_toggle(void) {
+    if (live_mode) return;
     playing = !playing;
     delivered_ms = millis();   // restart the hold timer on resume
     refresh_title();
 }
 void sim_playback_step(int dir) {
-    if (!n_states) return;
+    if (live_mode || !n_states) return;
     playing = false;
     cur = (cur + dir + n_states) % n_states;
     pending = true;
     refresh_title();
 }
 void sim_playback_jump(int idx) {
-    if (idx < 0 || idx >= n_states) return;
+    if (live_mode || idx < 0 || idx >= n_states) return;
     playing = false;
     cur = idx;
     pending = true;
     refresh_title();
 }
 void sim_playback_toggle_link(void) {
+    if (live_mode) return;        // the daemon owns link state here
     connected = !connected;
     refresh_title();
 }

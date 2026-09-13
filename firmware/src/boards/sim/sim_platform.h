@@ -11,6 +11,8 @@ bool sim_should_quit(void);
 // Implemented in display.cpp (owns the SDL window).
 void sim_display_set_title(const char* title);
 void sim_display_screenshot(const char* path);  // NULL → auto-numbered sim-shot-N.bmp
+// Window pixels → panel pixels (the window may be scaled; see SIM_SCALE).
+void sim_display_window_to_panel(int wx, int wy, int* px, int* py);
 
 // PWR button edges + fake battery, consumed by power.cpp.
 bool sim_take_pwr_pressed(void);
