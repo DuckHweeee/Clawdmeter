@@ -1,5 +1,6 @@
 #include "splash.h"
 #include "splash_animations.h"
+#include "mascot_scenes.h"
 #include "splash_geometry.h"
 #include "theme.h"
 #include "usage_rate.h"
@@ -36,6 +37,26 @@ static lv_obj_t *canvas = NULL;
 static lv_obj_t *label_status = NULL;     // shown only when no animations loaded
 static uint16_t *canvas_buf = NULL;        // 480x480 RGB565 (PSRAM)
 
+// One catalog over both art sources: the 17 animated Clawds from
+// splash_animations.h followed by the still scenes from mascot_scenes.h. The
+// scenes are single-frame splash_anim_def_t entries placed on the same 55x37
+// stage, so playback, composition and rendering treat them identically — a
+// still is just an animation whose loop is one frame long.
+static const splash_anim_def_t* catalog[SPLASH_ANIM_COUNT + MASCOT_SCENE_COUNT];
+static uint16_t catalog_count = 0;
+
+static void build_catalog(void) {
+    catalog_count = 0;
+    for (int i = 0; i < SPLASH_ANIM_COUNT; i++)   catalog[catalog_count++] = &splash_anims[i];
+    for (int i = 0; i < MASCOT_SCENE_COUNT; i++)  catalog[catalog_count++] = &mascot_scenes[i];
+}
+
+static int catalog_index(const char *name) {
+    for (int i = 0; i < catalog_count; i++)
+        if (strcmp(catalog[i]->name, name) == 0) return i;
+    return -1;
+}
+
 static uint16_t cur_anim = 0;
 static uint16_t cur_frame = 0;
 static uint32_t frame_started_ms = 0;
@@ -46,26 +67,46 @@ static bool active = false;
 // rate-driven group every this many ms.
 #define SPLASH_ROTATE_INTERVAL_MS 20000
 
-// Usage-rate animation groups: 4 groups × up to 4 animations each.
-// Filled at init by matching literal names from splash_anims[].
-// (jumping is the only unassigned animation — still reachable via splash_next.)
+// Usage-rate groups: 4 groups × up to GROUP_MAX entries, filled at init by
+// matching literal names against the catalog (animations *and* scenes — see
+// catalog[] below). Each group interleaves the animated Clawds with stills from
+// the mascot pack, so the rate still reads at a glance but the screen doesn't
+// repeat as quickly. Anything unlisted stays reachable via splash_next().
 #define GROUP_COUNT 4
-#define GROUP_MAX   4
-static int8_t  group_lists[GROUP_COUNT][GROUP_MAX];
+#define GROUP_MAX   8
+static int16_t group_lists[GROUP_COUNT][GROUP_MAX];
 static uint8_t group_size[GROUP_COUNT] = {0};
 static uint8_t group_rotation[GROUP_COUNT] = {0};
 
 static const char* GROUP_NAMES[GROUP_COUNT][GROUP_MAX] = {
     // Group 0 — idle / sleepy (calm, investigative). Magnifier first: it's
     // the boot pick, and lurking-first would boot to a near-empty screen.
-    { "magnifier", "walking", "pointing", "lurking" },
+    { "magnifier", "sleeping-soundly", "walking", "holding-green-leaf",
+      "pointing", "nature-growth-mushrooms", "lurking", "growing-pixel-nature" },
     // Group 1 — normal pace
-    { "crab walking", "waving", "trumpet", "basketball" },
+    { "crab walking", "thinking-in-code", "waving", "writing-software-code",
+      "trumpet", "reading-data-document", "basketball", "examining-green-globe" },
     // Group 2 — active (typing along with you)
-    { "laptop", "dancing", "skateboard", "soccer" },
+    { "laptop", "multi-window-workflow", "dancing", "processing-logic-symbols",
+      "skateboard", "debugging-system-bugs", "soccer", "fast-performance-trail" },
     // Group 3 — heavy burn (high-energy rides + the most exuberant jump)
-    { "racing car", "cloud", "sailing scene", "jumping happy" },
+    { "racing car", "fine-under-pressure", "cloud", "lifting-heavy-barbell",
+      "sailing scene", "angry-powerful-lightning", "jumping happy", "in-constant-loop" },
 };
+
+// Link trouble outranks the usage rate: when the daemon is gone or its payload
+// won't parse, the rate is stale and showing it is a lie. These scenes say so
+// instead. SPLASH_LINK_UNKNOWN (fresh boot, never connected) is deliberately
+// not an override — the boot splash should be Clawd, not an error.
+static splash_link_t link_state = SPLASH_LINK_UNKNOWN;
+
+static const char* link_scene(splash_link_t s) {
+    switch (s) {
+        case SPLASH_LINK_LOST:     return "disconnected-plug-pixel";
+        case SPLASH_LINK_BAD_DATA: return "system-error-alert";
+        default:                   return NULL;
+    }
+}
 
 // Scratch stage: the current animation frame composed centered onto the full
 // 60×60 grid (index 0 = background elsewhere). 3.6 KB of static RAM.
@@ -235,12 +276,9 @@ static void resolve_group_lists(void) {
             group_lists[g][s] = -1;
             const char* want = GROUP_NAMES[g][s];
             if (!want) continue;
-            for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
-                if (strcmp(splash_anims[i].name, want) == 0) {
-                    group_lists[g][group_size[g]++] = (int8_t)i;
-                    break;
-                }
-            }
+            int i = catalog_index(want);
+            if (i >= 0) group_lists[g][group_size[g]++] = (int16_t)i;
+            else Serial.printf("splash: group %d: no art named \"%s\"\n", g, want);
         }
     }
 }
@@ -374,10 +412,9 @@ static void mini_render(void) {
 }
 
 lv_obj_t* splash_mini_create(lv_obj_t *parent, const char *anim_name, int px) {
-    mini_anim = NULL;
-    for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
-        if (strcmp(splash_anims[i].name, anim_name) == 0) { mini_anim = &splash_anims[i]; break; }
-    }
+    if (catalog_count == 0) build_catalog();   // may run before splash_init()
+    const int ci = catalog_index(anim_name);
+    mini_anim = (ci >= 0) ? catalog[ci] : NULL;
     if (!mini_anim) return NULL;
     const int amax = (mini_anim->w > mini_anim->h) ? mini_anim->w : mini_anim->h;
     mini_cell = px / amax;
@@ -449,6 +486,11 @@ static const char* MAS_ACTS_BY_RATE[4][4] = {
 };
 static const uint16_t MAS_STILL_MS_BY_RATE[4] = { 10000, 7000, 5000, 3500 };
 
+// Corner-mascot lookup — deliberately scoped to the *animations* only, not the
+// full catalog. splash_mascot_create() sizes mas_buf for the largest act
+// (pointing, 28x21 cells); pack scenes run up to 31x23 and would overrun it.
+// Keep MAS_ACTS_BY_RATE on animation names, and this narrow lookup is what
+// enforces that — a scene name simply won't resolve.
 static const splash_anim_def_t* anim_by_name(const char *n) {
     for (int i = 0; i < SPLASH_ANIM_COUNT; i++)
         if (strcmp(splash_anims[i].name, n) == 0) return &splash_anims[i];
@@ -724,9 +766,10 @@ void splash_init(lv_obj_t *parent) {
     lv_obj_set_style_text_align(label_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(label_status);
 
+    build_catalog();
     resolve_group_lists();
 
-    if (SPLASH_ANIM_COUNT == 0) {
+    if (catalog_count == 0) {
         show_placeholder();
     } else {
         lv_obj_add_flag(label_status, LV_OBJ_FLAG_HIDDEN);
@@ -734,7 +777,7 @@ void splash_init(lv_obj_t *parent) {
         // PSRAM path pre-renders frame 0 into the canvas buffer. The direct
         // path draws nothing here — render_frame() bails while inactive, so the
         // splash never paints to the panel before it's actually shown.
-        const splash_anim_def_t *a = &splash_anims[0];
+        const splash_anim_def_t *a = catalog[0];
         render_frame(compose_stage(a, 0), a->palette);
 #endif
         frame_started_ms = millis();
@@ -744,19 +787,19 @@ void splash_init(lv_obj_t *parent) {
 }
 
 void splash_tick(void) {
-    if (!active || SPLASH_ANIM_COUNT == 0) return;
+    if (!active || catalog_count == 0) return;
     const uint32_t now = millis();
 
 #if SPLASH_DIRECT_DRAW
     // Deferred full repaint after a (re)show — runs now that LVGL has drawn the
     // black background this loop iteration.
     if (force_full) {
-        const splash_anim_def_t *fa = &splash_anims[cur_anim];
+        const splash_anim_def_t *fa = catalog[cur_anim];
         if (fa->frame_count) render_frame(compose_stage(fa, cur_frame), fa->palette);
     }
 #endif
 
-    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    const splash_anim_def_t *a = catalog[cur_anim];
     if (a->frame_count == 0) return;
 
     if (walk_active) walk_choreo(a);
@@ -826,38 +869,61 @@ void splash_tick(void) {
 }
 
 void splash_next(void) {
-    if (SPLASH_ANIM_COUNT == 0) return;
-    cur_anim = (cur_anim + 1) % SPLASH_ANIM_COUNT;
+    if (catalog_count == 0) return;
+    cur_anim = (cur_anim + 1) % catalog_count;
     cur_frame = 0;
     frame_started_ms = millis();
     last_pick_ms = frame_started_ms;
-    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    const splash_anim_def_t *a = catalog[cur_anim];
     anim_reset(a);
     render_frame(compose_stage(a, 0), a->palette);
-    Serial.printf("splash: -> %s\n", a->name);
+    Serial.printf("splash: -> %s (%s)\n", a->name, a->category);
+}
+
+// Select `idx` from the catalog and draw its first frame.
+static void select_art(int idx) {
+    cur_anim = (uint16_t)idx;
+    cur_frame = 0;
+    frame_started_ms = millis();
+    last_pick_ms = frame_started_ms;
+    const splash_anim_def_t *a = catalog[cur_anim];
+    anim_reset(a);
+    render_frame(compose_stage(a, 0), a->palette);
 }
 
 void splash_pick_for_current_rate(void) {
-    if (SPLASH_ANIM_COUNT == 0) return;
+    if (catalog_count == 0) return;
+
+    // A broken link outranks the rate — see link_scene().
+    const char *forced = link_scene(link_state);
+    if (forced) {
+        int i = catalog_index(forced);
+        if (i >= 0) { select_art(i); return; }
+    }
+
     int g = usage_rate_group();
     if (g < 0 || g >= GROUP_COUNT) g = 0;
     if (group_size[g] == 0) return;
 
     uint8_t slot = group_rotation[g] % group_size[g];
     group_rotation[g]++;
-    int8_t idx = group_lists[g][slot];
+    int16_t idx = group_lists[g][slot];
     if (idx < 0) return;
+    select_art(idx);
+}
 
-    cur_anim = (uint16_t)idx;
-    cur_frame = 0;
-    frame_started_ms = millis();
-    last_pick_ms = frame_started_ms;
-    const splash_anim_def_t *a = &splash_anims[cur_anim];
-    anim_reset(a);
-    render_frame(compose_stage(a, 0), a->palette);
+void splash_set_link(splash_link_t s) {
+    if (s == link_state) return;
+    const bool was_forced = link_scene(link_state) != NULL;
+    link_state = s;
+    // Re-pick only when the override comes or goes, so a healthy link doesn't
+    // interrupt the rotation on every payload.
+    if (active && (was_forced || link_scene(s) != NULL)) splash_pick_for_current_rate();
 }
 
 bool splash_is_active(void) { return active; }
+
+bool splash_uses_lvgl_canvas(void) { return !SPLASH_DIRECT_DRAW; }
 
 void splash_show(void) {
     splash_pick_for_current_rate();   // select animation; direct path defers the draw

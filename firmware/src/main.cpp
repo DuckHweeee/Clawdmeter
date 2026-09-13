@@ -354,8 +354,14 @@ void loop() {
 
     ble_state_t bs = ble_get_state();
     if (bs != last_ble_state) {
+        // A disconnect only counts as "lost" once we've actually had the daemon;
+        // advertising after a cold boot is not an error worth drawing.
+        static bool ever_connected = false;
+        if (bs == BLE_STATE_CONNECTED) ever_connected = true;
         last_ble_state = bs;
         ui_update_ble_status(bs, ble_get_device_name(), ble_get_mac_address());
+        splash_set_link(bs == BLE_STATE_CONNECTED ? SPLASH_LINK_OK
+                        : ever_connected ? SPLASH_LINK_LOST : SPLASH_LINK_UNKNOWN);
     }
 
     static int  last_pct      = -2;
@@ -389,8 +395,10 @@ void loop() {
                 if (splash_is_active()) splash_pick_for_current_rate();
             }
             ui_update(&usage);
+            splash_set_link(SPLASH_LINK_OK);
             ble_send_ack();
         } else {
+            splash_set_link(SPLASH_LINK_BAD_DATA);
             ble_send_nack();
         }
     }

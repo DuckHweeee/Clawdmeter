@@ -40,6 +40,7 @@ struct Layout {
     int16_t panel_pad_x, panel_pad_y;
     int16_t pill_pad_x, pill_pad_y;
     const lv_font_t* title_font;     // screen title / clock
+    const lv_font_t* splash_clock_font;  // small clock laid over the splash art
     const lv_font_t* pct_font;       // big percentage number
     const lv_font_t* ent_pct_font;   // enterprise spending number
     const lv_font_t* pill_font;      // "Current" / "Weekly" pill
@@ -86,6 +87,7 @@ static void compute_layout(const BoardCaps& c) {
     L.pill_pad_x = 18;
     L.pill_pad_y = 6;
     L.title_font   = &font_tiempos_56;
+    L.splash_clock_font = &font_styrene_28;
     L.pct_font     = &font_styrene_48;
     L.ent_pct_font = &font_tiempos_56;
     L.pill_font    = &font_styrene_28;
@@ -148,6 +150,7 @@ static void compute_layout(const BoardCaps& c) {
         L.pill_pad_x = 8;
         L.pill_pad_y = 2;
         L.title_font   = &font_tiempos_34;
+        L.splash_clock_font = &font_styrene_14;
         L.pct_font     = &font_styrene_24;
         L.ent_pct_font = &font_tiempos_34;
         L.pill_font    = &font_styrene_14;
@@ -219,6 +222,10 @@ static lv_obj_t* lbl_anim;      // status line: connection state + whimsical idl
 
 // ---- Battery indicator (shared, on top) ----
 static lv_obj_t* battery_img;
+// The same wall-clock, shown over the splash art. Only created on boards whose
+// splash composites through LVGL (see splash_uses_lvgl_canvas()).
+static lv_obj_t* lbl_splash_clock = nullptr;
+static void apply_splash_clock_visibility(void);
 static lv_obj_t* logo_img;
 static lv_image_dsc_t battery_dscs[5];  // empty, low, medium, full, charging
 
@@ -579,6 +586,20 @@ void ui_init(void) {
 #endif
     }
 
+    // Splash clock: same time as the usage title, laid over the splash art.
+    // Created before the battery icon so both end up above the splash container.
+    // Skipped entirely on boards whose splash bypasses LVGL — it would be
+    // painted over on the next full repaint and flicker.
+    if (splash_uses_lvgl_canvas()) {
+        lbl_splash_clock = lv_label_create(scr);
+        lv_label_set_text(lbl_splash_clock, "");
+        lv_obj_set_style_text_font(lbl_splash_clock, L.splash_clock_font, 0);
+        lv_obj_set_style_text_color(lbl_splash_clock, COL_TEXT, 0);
+        // No title_nudge here: the splash has no corner logo to balance against.
+        lv_obj_align(lbl_splash_clock, LV_ALIGN_TOP_MID, 0, L.title_y);
+        lv_obj_add_flag(lbl_splash_clock, LV_OBJ_FLAG_HIDDEN);
+    }
+
     battery_img = lv_image_create(scr);
     lv_image_set_src(battery_img, &battery_dscs[0]);
     lv_obj_set_pos(battery_img, L.scr_w - L.batt_w - L.margin, L.batt_y);
@@ -601,9 +622,11 @@ void ui_update(const UsageData* data) {
         clock_base_epoch = data->clock_epoch;
         clock_base_ms = last_data_ms;
         clock_fmt = data->clock_fmt;
+        apply_splash_clock_visibility();   // may be the payload that turned it on
     } else if (clock_base_epoch != 0) {   // clock turned off daemon-side → revert title to "Usage"
         clock_base_epoch = 0;
         clock_last_min = -1;
+        apply_splash_clock_visibility();
         lv_label_set_text(lbl_title, "Usage");
     }
 
@@ -698,33 +721,42 @@ static void update_view_state(void) {
                       LV_OBJ_FLAG_HIDDEN);
 }
 
+// Advance the clock: once the daemon has sent wall-clock time, the usage title
+// becomes the live time and the same string is mirrored onto the splash. Ticks
+// locally between payloads, and only rewrites the labels when the minute
+// changes. Runs on every screen — the splash clock is useless otherwise.
+static void update_clock(uint32_t now) {
+    if (clock_base_epoch <= 0) return;
+    time_t cur = (time_t)(clock_base_epoch + (now - clock_base_ms) / 1000);
+    struct tm tmv;
+    gmtime_r(&cur, &tmv);   // epoch is already local wall-clock → gmtime keeps it as-is
+    if (tmv.tm_min == clock_last_min) return;
+    clock_last_min = tmv.tm_min;
+
+    char tbuf[12];
+    if (clock_fmt == 12) {
+        int h12 = tmv.tm_hour % 12;
+        if (h12 == 0) h12 = 12;
+        snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, tmv.tm_min,
+                 tmv.tm_hour < 12 ? "AM" : "PM");
+    } else {
+        snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    }
+    lv_label_set_text(lbl_title, tbuf);
+    if (lbl_splash_clock) {
+        lv_label_set_text(lbl_splash_clock, tbuf);
+        lv_obj_align(lbl_splash_clock, LV_ALIGN_TOP_MID, 0, L.title_y);  // re-centre: width changes
+    }
+}
+
 void ui_tick_anim(void) {
+    update_clock(lv_tick_get());
+
     if (current_screen != SCREEN_USAGE) return;
     update_view_state();
     if (view_state == 1) splash_mini_tick();   // animate the sleeping creature on the idle screen
 
     uint32_t now = lv_tick_get();
-
-    // Title clock: once the daemon has sent wall-clock time, replace "Usage" with
-    // the live time, advanced locally so it ticks every minute between payloads.
-    if (clock_base_epoch > 0) {
-        time_t cur = (time_t)(clock_base_epoch + (now - clock_base_ms) / 1000);
-        struct tm tmv;
-        gmtime_r(&cur, &tmv);   // epoch is already local wall-clock → gmtime keeps it as-is
-        if (tmv.tm_min != clock_last_min) {   // only rewrite the title when the minute changes
-            clock_last_min = tmv.tm_min;
-            char tbuf[12];
-            if (clock_fmt == 12) {
-                int h12 = tmv.tm_hour % 12;
-                if (h12 == 0) h12 = 12;
-                snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, tmv.tm_min,
-                         tmv.tm_hour < 12 ? "AM" : "PM");
-            } else {
-                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-            }
-            lv_label_set_text(lbl_title, tbuf);
-        }
-    }
 
     if (now - anim_msg_start >= ANIM_MSG_MS) {
         anim_msg_idx = (anim_msg_idx + 1) % ANIM_MSG_COUNT;
@@ -763,6 +795,19 @@ static void apply_battery_visibility(void) {
     else                                  lv_obj_clear_flag(battery_img, LV_OBJ_FLAG_HIDDEN);
 }
 
+// The splash clock is the mirror image of the battery icon: splash only, and
+// only once the daemon has actually sent a time (otherwise the splash stays
+// clean for the mascot).
+static void apply_splash_clock_visibility(void) {
+    if (!lbl_splash_clock) return;
+    if (current_screen == SCREEN_SPLASH && clock_base_epoch > 0) {
+        lv_obj_clear_flag(lbl_splash_clock, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(lbl_splash_clock);
+    } else {
+        lv_obj_add_flag(lbl_splash_clock, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void global_click_cb(lv_event_t* e) {
     (void)e;
     if (current_screen == SCREEN_SPLASH) ui_show_screen(prev_non_splash_screen);
@@ -788,6 +833,7 @@ void ui_show_screen(screen_t screen) {
     if (screen != SCREEN_SPLASH) prev_non_splash_screen = screen;
     current_screen = screen;
     apply_battery_visibility();
+    apply_splash_clock_visibility();
 }
 
 void ui_toggle_splash(void) {
