@@ -436,7 +436,16 @@ async def poll_api(token: str) -> dict | None:
     if resp.status_code in (401, 403):
         log(f"API HTTP {resp.status_code} (token expired/invalid)")
         raise TokenExpired()
-    if resp.status_code >= 400:
+    # A 429 from the unified limiter still carries the utilization/reset
+    # headers — it is exactly the "you're at 100 %" moment the meter exists to
+    # show. Dropping it froze the widget on the last pre-limit reading (99 %)
+    # until the window reset, so only bail when the headers are missing.
+    has_usage_headers = any(
+        h in resp.headers
+        for h in ("anthropic-ratelimit-unified-5h-utilization",
+                  "anthropic-ratelimit-unified-overage-utilization")
+    )
+    if resp.status_code >= 400 and not (resp.status_code == 429 and has_usage_headers):
         log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
         return None
 

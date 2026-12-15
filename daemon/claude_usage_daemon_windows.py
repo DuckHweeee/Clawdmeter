@@ -198,7 +198,15 @@ async def poll_api(token: str) -> dict | None:
         # "run claude login" toast.
         log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
         raise AuthError(resp.status_code)
-    if resp.status_code >= 400:
+    # A 429 from the unified limiter still carries the utilization/reset
+    # headers — the "you're at 100 %" moment the meter exists to show — so
+    # parse it instead of freezing on the last pre-limit reading.
+    has_usage_headers = any(
+        h in resp.headers
+        for h in ("anthropic-ratelimit-unified-5h-utilization",
+                  "anthropic-ratelimit-unified-overage-utilization")
+    )
+    if resp.status_code >= 400 and not (resp.status_code == 429 and has_usage_headers):
         # Other 4xx/5xx (rate-limit, server error) — transient, not a token issue.
         log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
         return None
