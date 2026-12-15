@@ -207,10 +207,43 @@ Monterey working. Swift only allows top-level code in `main.swift`, so launch
 is split into `macos/main.swift`; that split is what lets the snapshot/format
 logic be compiled into a test binary.
 
-**A real macOS widget is not on the table here**: desktop widgets need Sonoma
-(14+), and Notification Center widgets need a signed WidgetKit extension built
-with full Xcode. A menu bar item is the equivalent that Monterey + Command Line
-Tools can actually deliver.
+**A real macOS widget** (the kind you add from "Edit Widgets" onto the desktop
+or Notification Center) now ships too: `./build-native-widget-mac.sh --install`,
+sources in `macos/widget/`. It needs macOS 14+ and the full Xcode SDK for
+WidgetKit, which is why the menu bar utility stays the Command-Line-Tools-only
+option. Built with plain `swiftc` and a hand-laid bundle — no `.xcodeproj`.
+Three things are load-bearing, each of which fails *silently*:
+
+1. **The extension must be linked with `-e _NSExtensionMain`.** With Swift's own
+   `main` the process starts, WidgetKit resolves the bundle, then returns and
+   exits; chronod logs only "connection … was invalidated" and the widget never
+   appears in the gallery. Every shipping widget binary imports
+   `_NSExtensionMain` (`nm -u` on Calendar's or Outlook's confirms it) — that is
+   what Xcode sets for app extension targets.
+2. **`pkd` refuses to register an `.appex` that is not sandboxed** — no error
+   anywhere, it just never shows up. Ad-hoc signing is fine; no team needed.
+3. **An app group is not an option without a real team ID.** containermanagerd
+   rejects a group container whose id lacks the team prefix and kills the
+   extension on launch. Instead the widget reads the daemon's file through a
+   sandbox temporary exception, plus a mirror the host app writes into the
+   widget's own container (`~/Library/Containers/…/Data/last.json`).
+
+Clawd is animated in the widget too, within what WidgetKit allows: it renders a
+timeline of static entries and never runs a loop, so
+`tools/make_widget_frames.js` emits one PNG per frame out of
+`splash_animations.h` and each timeline entry shows the next frame. A reload
+plays one pass at ~2 fps, then holds the resting pose and ticks the countdowns
+per minute — so Clawd moves each time the daemon lands a new payload. The
+animation is picked from the session level (calm walk → wave → dance → happy
+jump), the widget's stand-in for the device's rate-based `GROUP_NAMES`, which
+needs a sample history the widget process does not keep.
+
+The host app exists because a widget can only be installed through a containing
+app; it also earns its keep as a LaunchAgent (`com.user.clawdmeter.widgethost`)
+that pokes `WidgetCenter` when a new payload lands. Without it the widget would
+only refresh on WidgetKit's own schedule (the timeline asks for a reload every
+20 minutes, with the reset countdowns advanced locally in between, the same
+trick `update_clock()` uses on the device).
 
 ## QA your own UI changes — don't ask the user
 

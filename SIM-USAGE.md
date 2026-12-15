@@ -163,6 +163,75 @@ mkdir -p /tmp/bartest && cp <tests>.swift /tmp/bartest/main.swift
 swiftc -framework Cocoa -o /tmp/bartests macos/ClawdmeterBar.swift /tmp/bartest/main.swift
 ```
 
+### Native macOS widget (WidgetKit)
+
+```bash
+./build-native-widget-mac.sh              # -> dist/Clawdmeter Widget.app
+./build-native-widget-mac.sh --install    # + ~/Applications + register + login agent
+```
+
+The real thing: right-click the desktop (or click the menu bar clock) -> **Edit
+Widgets** -> search *Clawdmeter*, then drag small / medium / large onto the
+desktop or Notification Center. Needs macOS 14+ and full Xcode (the WidgetKit
+SDK); everything else here is Command Line Tools only.
+
+Sources in `macos/widget/`: `Shared.swift` (payload reading, shared with the
+host app), `WidgetViews.swift` (the device's usage screen restated in SwiftUI,
+using the same `theme.h` tokens), `WidgetMain.swift` (timeline), `host/` (the
+containing app). No `.xcodeproj` — `swiftc` plus a hand-laid bundle, signed
+ad-hoc.
+
+Three constraints shape the design, and each one fails silently rather than
+with an error — worth knowing before touching this:
+
+- **The extension must be linked with `-e _NSExtensionMain`.** Left with Swift's
+  own `main`, the process launches, WidgetKit resolves the widget bundle, and
+  then just returns; chronod reports `connection ... was invalidated` and the
+  widget is absent from the gallery. `nm -u` on any shipping widget binary
+  (Calendar's, Outlook's) shows `_NSExtensionMain` — it is what Xcode links app
+  extension targets with.
+- **The extension must be sandboxed or `pkd` will not register it at all** — so
+  it carries `com.apple.security.app-sandbox`. Ad-hoc signing is enough.
+- **An app group cannot carry the data.** containermanagerd rejects a group
+  container id that is not prefixed with a real team ID ("Group containers
+  identifiers should be prefixed by requestor's team ID") and the extension dies
+  on launch. So the widget reads the daemon's file through a sandbox temporary
+  exception for `~/.config/claude-usage-monitor/`, and the host app also mirrors
+  the payload into the widget's own container
+  (`~/Library/Containers/com.user.clawdmeter.widgethost.widget/Data/last.json`),
+  which needs no entitlement at all. Newest of the two wins.
+
+**The mascot animates.** Not with a loop — a widget has no render loop — but by
+stepping frames across timeline entries. `tools/make_widget_frames.js` renders
+one PNG per frame straight out of `splash_animations.h` (the same official art
+the device plays, no ImageMagick) into the extension's Resources, with a
+`clawd_anims.json` manifest:
+
+```bash
+node tools/make_widget_frames.js <out dir> [cell px]   # the build script calls this
+```
+
+Each reload plays one pass at ~2 fps (`animStepSeconds`), then holds the
+animation's resting frame and ticks the reset countdowns once a minute until the
+next payload. Which animation plays comes from the session level — walk, wave,
+dance, happy jump — the widget's stand-in for the firmware's rate-driven
+`GROUP_NAMES`, since `usage_rate.h` needs a sample history the widget process
+does not keep.
+
+Refresh: the timeline hands WidgetKit 20 one-minute entries whose reset
+countdowns are advanced locally (same idea as `update_clock()` on the device)
+and asks for a reload after 20 minutes. The percentages would lag that long on
+their own, so the host app runs as a LaunchAgent
+(`com.user.clawdmeter.widgethost`), watches `last.json`, and calls
+`WidgetCenter.reloadAllTimelines()` when the daemon writes a new payload —
+throttled to the daemon's own 60 s poll. To remove everything:
+
+```bash
+launchctl unload -w ~/Library/LaunchAgents/com.user.clawdmeter.widgethost.plist
+rm ~/Library/LaunchAgents/com.user.clawdmeter.widgethost.plist
+rm -rf ~/Applications/"Clawdmeter Widget.app"
+```
+
 ## Headless screenshots (CI-friendly)
 
 ```bash
